@@ -20,7 +20,96 @@ def notice(**changes):
     return row
 
 
+class FakeLink:
+    def __init__(self, attrs=None, fail=False):
+        self.attrs = attrs or {}
+        self.fail = fail
+        self.clicked = 0
+
+    def get_attribute(self, name):
+        if name == 'href' and 'href' not in self.attrs:
+            return None
+        return self.attrs.get(name)
+
+    def click(self, **kwargs):
+        self.clicked += 1
+        if self.fail:
+            raise TimeoutError('locator.click: Timeout 15000ms exceeded.')
+
+
+class FakeNavigation:
+    def __init__(self, fail):
+        self.fail = fail
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.fail:
+            raise TimeoutError('page.expect_navigation: Timeout 15000ms exceeded.')
+        return False
+
+
+class FakePage:
+    def __init__(self, click_fails=False, goto_results=(None,), url='https://www.i-sh.co.kr/list.do'):
+        self.click_fails = click_fails
+        self.goto_results = list(goto_results)
+        self.visited = []
+        self.url = url
+
+    def expect_navigation(self, **kwargs):
+        return FakeNavigation(self.click_fails)
+
+    def goto(self, url, **kwargs):
+        self.visited.append(url)
+        result = self.goto_results.pop(0) if len(self.goto_results) > 1 else self.goto_results[0]
+        if isinstance(result, Exception):
+            raise result
+        self.url = url
+        return None
+
+
 class SHTests(unittest.TestCase):
+    def test_detail_seq_read_from_list_markup(self):
+        self.assertEqual(sh.detail_seq("getDetailView('312005')"),'312005')
+        self.assertEqual(sh.detail_seq('javascript:getDetailView("301479");'),'301479')
+        self.assertEqual(sh.detail_seq(None,'https://www.i-sh.co.kr/main/lay2/program/S1T294C296/www/brd/m_244/view.do?seq=308717'),'308717')
+        for value in (None,'','getDetailView()','getDetailView(seq)','view.do?seq=abc','onclick=return false'):
+            self.assertIsNone(sh.detail_seq(value))
+
+    def test_detail_url_rejects_non_numeric_seq(self):
+        self.assertEqual(sh.detail_url('312005'),'https://www.i-sh.co.kr/main/lay2/program/S1T294C296/www/brd/m_244/view.do?seq=312005')
+        for value in ('','abc','312005&x=1','12 005',312005,None):
+            with self.assertRaises(ValueError):
+                sh.detail_url(value)
+
+    def test_detail_click_failure_falls_back_to_direct_url(self):
+        page=FakePage(click_fails=True)
+        link=FakeLink({'onclick':"getDetailView('312005')"},fail=True)
+        row=FakeLink({'onclick':"getDetailView('312005')"})
+        self.assertEqual(sh.open_detail(page,link,row),('direct','312005'))
+        self.assertEqual(page.visited,[sh.detail_url('312005')])
+
+    def test_detail_click_success_never_uses_direct_url(self):
+        page=FakePage()
+        link=FakeLink({'onclick':"getDetailView('312005')"})
+        self.assertEqual(sh.open_detail(page,link,FakeLink())[0],'click')
+        self.assertEqual(page.visited,[])
+        self.assertEqual(link.clicked,1)
+
+    def test_detail_direct_url_retried_once_when_navigation_aborts(self):
+        page=FakePage(click_fails=True,goto_results=(RuntimeError('net::ERR_ABORTED'),None))
+        link=FakeLink({'onclick':"getDetailView('301479')"},fail=True)
+        self.assertEqual(sh.open_detail(page,link)[0],'direct')
+        self.assertEqual(len(page.visited),2)
+
+    def test_detail_failure_without_seq_still_raises(self):
+        page=FakePage(click_fails=True)
+        link=FakeLink({},fail=True)
+        with self.assertRaises(TimeoutError):
+            sh.open_detail(page,link)
+        self.assertEqual(page.visited,[])
+
     def test_date_same_year_end_and_single_day(self):
         self.assertEqual(sh.dates('2026.11.02.(월) 10:00 ~ 11.03.(화) 17:00',c),('2026-11-02','2026-11-03'))
         self.assertEqual(sh.dates('2026.11.04.(수) 10:00 ~ 17:00',c),('2026-11-04','2026-11-04'))

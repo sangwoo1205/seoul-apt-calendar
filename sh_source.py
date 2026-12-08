@@ -7,6 +7,10 @@ from urllib.parse import parse_qs, urlsplit
 
 LIST_URL = 'https://www.i-sh.co.kr/main/lay2/program/S1T294C296/www/brd/m_244/list.do'
 LIST_NAME = '주택분양 공고 및 공지 목록'
+# 목록 행의 onclick=getDetailView('seq')이 거치는 트래픽 제어가 멈춰도 같은 본문을 받는 상세 주소.
+VIEW_URL = 'https://www.i-sh.co.kr/main/lay2/program/S1T294C296/www/brd/m_244/view.do'
+DETAIL_TIMEOUT_MS = 15000
+DETAIL_SEQ = (re.compile(r"getDetailView\(\s*['\"]?(\d+)['\"]?\s*\)"), re.compile(r'[?&]seq=(\d+)'))
 DATE = re.compile(r'(?<!\d)(?:(\d{4})\s*[.\-/]\s*)?(\d{1,2})\s*[.\-/]\s*(\d{1,2})(?:\.)?(?!\d)')
 
 
@@ -143,6 +147,63 @@ def parse_notice(item, core):
     return row, reviews
 
 
+def detail_seq(*values):
+    """목록 행/링크의 onclick·href에서 공고 고유번호를 읽는다. 확인 불가면 None."""
+    for value in values:
+        if not value:
+            continue
+        for pattern in DETAIL_SEQ:
+            found = pattern.search(str(value))
+            if found:
+                return found.group(1)
+    return None
+
+
+def detail_url(seq):
+    """고유번호가 숫자로 확인된 공고의 상세 주소만 만든다."""
+    if not isinstance(seq, str) or not re.fullmatch(r'\d+', seq):
+        raise ValueError('SH: 공고 고유번호가 숫자가 아닙니다.')
+    return VIEW_URL + '?seq=' + seq
+
+
+def attribute(element, name):
+    """없는 요소/속성은 None. 목록 마크업이 조금 달라도 수집은 계속한다."""
+    try:
+        return element.get_attribute(name)
+    except Exception:
+        return None
+
+
+def open_detail(page, link, row=None, timeout_ms=DETAIL_TIMEOUT_MS):
+    """목록 행 클릭으로 상세를 연다. 클릭이 막히면 고유번호로 상세 주소를 직접 연다.
+
+    SH 목록의 제목 클릭은 NetFunnel 트래픽 제어를 거치므로 그것만 지연·차단될 수 있다.
+    조회·페이지 이동은 폼 submit이라 영향이 없으므로 이 단계만 우회한다.
+    반환: (이동 방식 'click'/'direct', 고유번호 또는 None). 폴백도 불가하면 예외를 올린다.
+    """
+    seq = detail_seq(attribute(row, 'onclick') if row is not None else None,
+                     attribute(link, 'onclick'), attribute(link, 'href'))
+    if not seq:
+        # 고유번호를 확인할 수 없으면 기존처럼 클릭 이동 결과에만 의존한다.
+        with page.expect_navigation(wait_until='domcontentloaded'):
+            link.click()
+        return 'click', None
+    try:
+        with page.expect_navigation(wait_until='domcontentloaded', timeout=timeout_ms):
+            link.click(timeout=timeout_ms)
+        return 'click', seq
+    except Exception:
+        # 이미 시작된 이동이 끊기며 ERR_ABORTED가 날 수 있어 한 번 더 시도한다.
+        error = None
+        for _ in range(2):
+            try:
+                page.goto(detail_url(seq), wait_until='domcontentloaded', timeout=timeout_ms)
+                return 'direct', seq
+            except Exception as exc:
+                error = exc
+        raise error
+
+
 def pagination(text, core):
     match = re.search(r'총\s*([\d,]+)\s*건\s*\[(\d+)\s*/\s*(\d+)\s*페이지\]', text)
     if not match:
@@ -194,16 +255,19 @@ def read_browser(today, core):
                     if not sale_title(title):
                         continue
                     link = page.get_by_role('table',name=LIST_NAME,exact=True).get_by_role('link',name=title,exact=True)
+                    row = link.locator('xpath=ancestor::tr[1]')
                     stage = '공고 상세 열기'
-                    with page.expect_navigation(wait_until='domcontentloaded'):
-                        link.click()
+                    _, seq_hint = open_detail(page, link, row)
                     stage = '공고 본문 읽기'
                     notice = page.get_by_role('table',name=title,exact=True).filter(has_text=re.compile(r'등록일\s*[:：]'))
                     notice.wait_for()
                     cells = notice.get_by_role('cell').evaluate_all('(els) => els.map(el => el.innerText)')
                     body = max(cells,key=len) if cells else ''
                     preview = notice.get_by_role('link',name='미리보기',exact=True).first.get_attribute('href')
-                    seq = parse_qs(urlsplit(preview or '').query).get('seq',[''])[0]
+                    # 폴백으로 연 경우 클릭 주소가 남지 않으므로 현재 주소의 seq를 먼저 읽는다.
+                    seq = (parse_qs(urlsplit(page.url).query).get('seq',[''])[0]
+                           or parse_qs(urlsplit(preview or '').query).get('seq',[''])[0]
+                           or seq_hint or '')
                     posted = re.search(r'등록일\s*[:：]\s*(\d{4}-\d{2}-\d{2})',notice.inner_text())
                     if not seq.isdigit() or not posted:
                         raise core.BuildError('SH: 공고 고유번호/게시일 확인 불가.')
@@ -211,7 +275,12 @@ def read_browser(today, core):
                     raw.append({'seq':seq,'title':title,'body':body,'posted':posted.group(1),'url':url})
                     stage = '검색 목록으로 복귀'
                     page.go_back(wait_until='domcontentloaded')
-                    page.get_by_role('table',name=LIST_NAME,exact=True).wait_for()
+                    try:
+                        page.get_by_role('table',name=LIST_NAME,exact=True).wait_for(timeout=DETAIL_TIMEOUT_MS)
+                    except Exception:
+                        # 클릭 이동이 중간에 끊기면 방문 기록이 한 번 더 남을 수 있다.
+                        page.go_back(wait_until='domcontentloaded')
+                        page.get_by_role('table',name=LIST_NAME,exact=True).wait_for()
                 if number < pages:
                     with page.expect_navigation(wait_until='domcontentloaded'):
                         page.get_by_role('link',name=str(number+1),exact=True).click()
